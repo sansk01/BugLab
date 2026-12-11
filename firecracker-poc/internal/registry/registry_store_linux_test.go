@@ -4,6 +4,7 @@ package registry
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -266,6 +267,11 @@ func TestRegistryDetectsCorruptJSONWithoutOverwriting(t *testing.T) {
 		{name: "recovery missing reason", content: []byte(`{"version": 1, "runs": {"run-01": {"runId": "run-01", "status": "QUARANTINED", "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "2026-12-03T00:00:01Z", "recovery": {"reason": "   ", "recordedAt": "2026-12-03T00:00:01Z"}}}}`)},
 		{name: "recovery zero recordedAt", content: []byte(`{"version": 1, "runs": {"run-01": {"runId": "run-01", "status": "QUARANTINED", "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "2026-12-03T00:00:01Z", "recovery": {"reason": "oops", "recordedAt": "0001-01-01T00:00:00Z"}}}}`)},
 		{name: "recovery recordedAt earlier than createdAt", content: []byte(`{"version": 1, "runs": {"run-01": {"runId": "run-01", "status": "QUARANTINED", "createdAt": "2026-12-03T00:00:10Z", "updatedAt": "2026-12-03T00:00:11Z", "recovery": {"reason": "oops", "recordedAt": "2026-12-03T00:00:05Z"}}}}`)},
+		{name: "duplicate version keys", content: []byte(`{"version": 99, "version": 1, "runs": {}}`)},
+		{name: "duplicate runs keys", content: []byte(`{"version": 1, "runs": {}, "runs": {"run-01": {"runId": "run-01", "status": "CREATED", "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "2026-12-03T00:00:00Z"}}}`)},
+		{name: "case colliding status and STATUS", content: []byte(`{"version": 1, "runs": {"run-01": {"runId": "run-01", "status": "CREATED", "STATUS": "CLEANED", "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "2026-12-03T00:00:00Z"}}}`)},
+		{name: "case colliding recovery Reason", content: []byte(`{"version": 1, "runs": {"run-01": {"runId": "run-01", "status": "QUARANTINED", "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "2026-12-03T00:00:01Z", "recovery": {"reason": "a", "Reason": "b", "recordedAt": "2026-12-03T00:00:01Z"}}}}`)},
+		{name: "duplicate nested object keys", content: []byte(`{"version": 1, "runs": {}, "meta": {"inner": {"dup": 1, "dup": 2}}}`)},
 	}
 
 	for _, tc := range cases {
@@ -680,6 +686,119 @@ func TestRegistryMaxFileSizeEnforcement(t *testing.T) {
 	if _, err := defaultStore.Get("run-huge"); !errors.Is(err, ErrRegistryTooLarge) {
 		t.Fatalf("Get exceeding DefaultMaxRegistryFileBytes error = %v, want %v", err, ErrRegistryTooLarge)
 	}
+
+	// Write-path size limit enforcement (exact boundary succeeds; 1 byte over fails before temp creation).
+	t.Run("write_limit_exact_and_one_byte_over_rejected_before_temp", func(t *testing.T) {
+		t.Parallel()
+
+		writeDir := filepath.Join(t.TempDir(), "write-limit-reg")
+		baseTime := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+		curTime := baseTime
+		wStore, err := NewStore(writeDir, WithClock(func() time.Time { return curTime }))
+		if err != nil {
+			t.Fatalf("NewStore(writeDir) error: %v", err)
+		}
+
+		encodedLen := func(reg RegistryFile) int64 {
+			b, mErr := json.MarshalIndent(reg, "", "  ")
+			if mErr != nil {
+				t.Fatalf("MarshalIndent helper error: %v", mErr)
+			}
+			return int64(len(b) + 1) // + '\n' appended by saveLockedPlatform
+		}
+
+		// 1. Exact boundary on Create succeeds.
+		rec1 := RunRecord{RunID: "run-w1", Status: StatusCreated, CreatedAt: curTime, UpdatedAt: curTime}
+		exactCreate1 := encodedLen(RegistryFile{Version: CurrentSchemaVersion, Runs: map[string]RunRecord{"run-w1": rec1}})
+		wStore.maxFileBytes = exactCreate1
+
+		var createTempCalls int
+		origOps := wStore.ops
+		wStore.ops.createTemp = func(dirFD int, dirPath string) (*os.File, string, error) {
+			createTempCalls++
+			return origOps.createTemp(dirFD, dirPath)
+		}
+
+		if _, err := wStore.Create("run-w1"); err != nil {
+			t.Fatalf("Create at exact maxFileBytes=%d error: %v", exactCreate1, err)
+		}
+		if createTempCalls != 1 {
+			t.Fatalf("createTempCalls after exact Create = %d, want 1", createTempCalls)
+		}
+		bytesAfter1, err := os.ReadFile(wStore.Path())
+		if err != nil || int64(len(bytesAfter1)) != exactCreate1 {
+			t.Fatalf("on-disk size = %d (err=%v), want exact %d", len(bytesAfter1), err, exactCreate1)
+		}
+
+		// 2. Exact boundary on Update succeeds.
+		curTime = baseTime.Add(time.Second)
+		rec1Staged := RunRecord{RunID: "run-w1", Status: StatusStaged, CreatedAt: rec1.CreatedAt, UpdatedAt: curTime, Error: "1234"}
+		exactUpdate := encodedLen(RegistryFile{Version: CurrentSchemaVersion, Runs: map[string]RunRecord{"run-w1": rec1Staged}})
+		wStore.maxFileBytes = exactUpdate
+		createTempCalls = 0
+		if _, err := wStore.Update("run-w1", UpdateRequest{Status: StatusStaged, Error: strPtr("1234")}); err != nil {
+			t.Fatalf("Update at exact maxFileBytes=%d error: %v", exactUpdate, err)
+		}
+		if createTempCalls != 1 {
+			t.Fatalf("createTempCalls after exact Update = %d, want 1", createTempCalls)
+		}
+		bytesBeforeReject, err := os.ReadFile(wStore.Path())
+		if err != nil || int64(len(bytesBeforeReject)) != exactUpdate {
+			t.Fatalf("on-disk size after exact Update = %d (err=%v), want %d", len(bytesBeforeReject), err, exactUpdate)
+		}
+
+		// 3. One byte over limit on Update rejected cleanly before creating a temp file.
+		curTime = baseTime.Add(2 * time.Second)
+		rec1Configured := RunRecord{RunID: "run-w1", Status: StatusConfigured, CreatedAt: rec1.CreatedAt, UpdatedAt: curTime, Error: "12345"}
+		exactNextUpdate := encodedLen(RegistryFile{Version: CurrentSchemaVersion, Runs: map[string]RunRecord{"run-w1": rec1Configured}})
+		wStore.maxFileBytes = exactNextUpdate - 1 // exactNextUpdate == maxFileBytes + 1 (>= exactUpdate)
+		createTempCalls = 0
+		if _, err := wStore.Update("run-w1", UpdateRequest{Status: StatusConfigured, Error: strPtr("12345")}); !errors.Is(err, ErrRegistryTooLarge) {
+			t.Fatalf("Update 1 byte above limit error = %v, want %v", err, ErrRegistryTooLarge)
+		}
+		if createTempCalls != 0 {
+			t.Fatalf("Update over limit must fail before createTemp, got %d createTemp calls", createTempCalls)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(writeDir, ".registry-*.tmp")); len(matches) != 0 {
+			t.Fatalf("expected 0 leftover temp files after rejected Update, found %v", matches)
+		}
+		bytesAfterRejectUpdate, err := os.ReadFile(wStore.Path())
+		if err != nil || !bytes.Equal(bytesAfterRejectUpdate, bytesBeforeReject) {
+			t.Fatalf("registry.json altered after rejected Update")
+		}
+		if got, gErr := wStore.Get("run-w1"); gErr != nil || got.Status != StatusStaged || got.Error != "1234" {
+			t.Fatalf("prior state corrupted after rejected Update: got=%+v err=%v", got, gErr)
+		}
+
+		// 4. One byte over limit on Create rejected cleanly before creating a temp file.
+		curTime = baseTime.Add(3 * time.Second)
+		rec2 := RunRecord{RunID: "run-w2", Status: StatusCreated, CreatedAt: curTime, UpdatedAt: curTime}
+		exactCreate2 := encodedLen(RegistryFile{
+			Version: CurrentSchemaVersion,
+			Runs:    map[string]RunRecord{"run-w1": rec1Staged, "run-w2": rec2},
+		})
+		wStore.maxFileBytes = exactCreate2 - 1 // exactCreate2 == maxFileBytes + 1 (>= len(bytesBeforeReject))
+		createTempCalls = 0
+		if _, err := wStore.Create("run-w2"); !errors.Is(err, ErrRegistryTooLarge) {
+			t.Fatalf("Create 1 byte above limit error = %v, want %v", err, ErrRegistryTooLarge)
+		}
+		if createTempCalls != 0 {
+			t.Fatalf("Create over limit must fail before createTemp, got %d createTemp calls", createTempCalls)
+		}
+		if matches, _ := filepath.Glob(filepath.Join(writeDir, ".registry-*.tmp")); len(matches) != 0 {
+			t.Fatalf("expected 0 leftover temp files after rejected Create, found %v", matches)
+		}
+		bytesAfterRejectCreate, err := os.ReadFile(wStore.Path())
+		if err != nil || !bytes.Equal(bytesAfterRejectCreate, bytesBeforeReject) {
+			t.Fatalf("registry.json altered after rejected Create")
+		}
+		if _, gErr := wStore.Get("run-w2"); !errors.Is(gErr, ErrRunNotFound) {
+			t.Fatalf("rejected Create should not persist run-w2, got err=%v", gErr)
+		}
+		if got, gErr := wStore.Get("run-w1"); gErr != nil || got.Status != StatusStaged {
+			t.Fatalf("run-w1 altered after rejected Create: got=%+v err=%v", got, gErr)
+		}
+	})
 }
 
 func TestRegistryCrashRecoveryAndTempFiles(t *testing.T) {
@@ -994,6 +1113,81 @@ func TestRegistryCrashRecoveryAndTempFiles(t *testing.T) {
 		}
 		if _, err := os.Lstat(exactMatchTmp); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("exact-live-replica temp should have been removed: %v", err)
+		}
+	})
+
+	// Case 5: Malformed duplicate-key / case-colliding temporary snapshots are rejected by schema
+	// validation, preserved safely without promotion or deletion, and kept idempotent.
+	t.Run("malformed_duplicate_and_case_colliding_temps_preserved", func(t *testing.T) {
+		t.Parallel()
+		dir := filepath.Join(t.TempDir(), "registry")
+		baseTime := time.Date(2026, 12, 4, 13, 0, 0, 0, time.UTC)
+		store, err := NewStore(dir, WithClock(fixedClock(baseTime)))
+		if err != nil {
+			t.Fatalf("NewStore error: %v", err)
+		}
+		created, err := store.Create("run-mal")
+		if err != nil {
+			t.Fatalf("Create error: %v", err)
+		}
+		liveBytes, err := os.ReadFile(store.Path())
+		if err != nil {
+			t.Fatalf("ReadFile liveBytes error: %v", err)
+		}
+
+		dupVerPath := filepath.Join(dir, ".registry-dup-version.tmp")
+		dupRunsPath := filepath.Join(dir, ".registry-dup-runs.tmp")
+		caseStatusPath := filepath.Join(dir, ".registry-case-status.tmp")
+		caseRecoveryPath := filepath.Join(dir, ".registry-case-recovery.tmp")
+
+		ts := created.CreatedAt.Format(time.RFC3339Nano)
+		for p, body := range map[string]string{
+			dupVerPath:       fmt.Sprintf(`{"version":99,"version":1,"runs":{"run-mal":{"runId":"run-mal","status":"CREATED","createdAt":%q,"updatedAt":%q}}}`, ts, ts),
+			dupRunsPath:      fmt.Sprintf(`{"version":1,"runs":{},"runs":{"run-mal":{"runId":"run-mal","status":"CREATED","createdAt":%q,"updatedAt":%q}}}`, ts, ts),
+			caseStatusPath:   fmt.Sprintf(`{"version":1,"runs":{"run-mal":{"runId":"run-mal","status":"CREATED","STATUS":"CREATED","createdAt":%q,"updatedAt":%q}}}`, ts, ts),
+			caseRecoveryPath: fmt.Sprintf(`{"version":1,"runs":{"run-mal":{"runId":"run-mal","status":"QUARANTINED","createdAt":%q,"updatedAt":%q,"recovery":{"reason":"ok","Reason":"dup","recordedAt":%q}}}}`, ts, ts, ts),
+		} {
+			if wErr := os.WriteFile(p, []byte(body), 0o600); wErr != nil {
+				t.Fatalf("WriteFile %s error: %v", p, wErr)
+			}
+		}
+
+		findings, err := store.InspectTempFiles()
+		if err != nil {
+			t.Fatalf("InspectTempFiles error: %v", err)
+		}
+		if len(findings) != 4 {
+			t.Fatalf("expected 4 findings, got %+v", findings)
+		}
+		for _, f := range findings {
+			if f.Status != TempPreservedCorrupt {
+				t.Fatalf("malformed temp %s status = %s, want %s (%+v)", f.Name, f.Status, TempPreservedCorrupt, f)
+			}
+		}
+
+		rep1, err := store.Recover()
+		if err != nil {
+			t.Fatalf("Recover error: %v", err)
+		}
+		if len(rep1.CleanedTempFiles) != 0 || len(rep1.PreservedTempFiles) != 4 {
+			t.Fatalf("expected 0 cleaned and 4 preserved malformed temps, got %+v", rep1)
+		}
+		for _, p := range []string{dupVerPath, dupRunsPath, caseStatusPath, caseRecoveryPath} {
+			if _, sErr := os.Lstat(p); sErr != nil {
+				t.Fatalf("malformed temp %q should remain preserved on disk: %v", p, sErr)
+			}
+		}
+
+		rep2, err := store.Recover()
+		if err != nil {
+			t.Fatalf("second Recover error: %v", err)
+		}
+		if len(rep2.CleanedTempFiles) != 0 || len(rep2.PreservedTempFiles) != 4 {
+			t.Fatalf("second Recover not idempotent: %+v", rep2)
+		}
+		afterLive, err := os.ReadFile(store.Path())
+		if err != nil || !bytes.Equal(afterLive, liveBytes) {
+			t.Fatalf("live registry.json modified during Recover of malformed temps")
 		}
 	})
 }

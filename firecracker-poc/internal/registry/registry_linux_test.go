@@ -478,7 +478,48 @@ func TestRegistryLinuxFIFORejectionAndPermissions(t *testing.T) {
 		t.Fatalf("restore lockfile 0600 error: %v", err)
 	}
 
-	// 5. Unsafe symlink/FIFO/0644 temp artifacts during Recover are preserved safely without blocking or following.
+	// 4b. Mode 0700 (owner execute bit) must also be rejected on registry.json, .registry.lock, and .tmp files (<= 0600).
+	if err := os.Chmod(permStore.Path(), 0o700); err != nil {
+		t.Fatalf("Chmod registry.json 0700 error: %v", err)
+	}
+	if _, err := permStore.Get("run-perm-01"); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("Get on 0700 registry.json error = %v, want %v", err, ErrInsecurePermissions)
+	}
+	if _, err := permStore.List(); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("List on 0700 registry.json error = %v, want %v", err, ErrInsecurePermissions)
+	}
+	if _, err := permStore.Update("run-perm-01", UpdateRequest{Status: StatusStaged}); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("Update on 0700 registry.json error = %v, want %v", err, ErrInsecurePermissions)
+	}
+	if _, err := permStore.Recover(); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("Recover on 0700 registry.json error = %v, want %v", err, ErrInsecurePermissions)
+	}
+	if err := os.Chmod(permStore.Path(), 0o600); err != nil {
+		t.Fatalf("restore registry.json 0600 after 0700 test error: %v", err)
+	}
+
+	if err := os.Chmod(filepath.Join(permDir, lockFileName), 0o700); err != nil {
+		t.Fatalf("Chmod lockfile 0700 error: %v", err)
+	}
+	if _, err := permStore.Get("run-perm-01"); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("Get on 0700 lockfile error = %v, want %v", err, ErrInsecurePermissions)
+	}
+	if _, err := permStore.Create("run-perm-02"); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("Create on 0700 lockfile error = %v, want %v", err, ErrInsecurePermissions)
+	}
+	if _, err := permStore.Recover(); !errors.Is(err, ErrInsecurePermissions) {
+		t.Fatalf("Recover on 0700 lockfile error = %v, want %v", err, ErrInsecurePermissions)
+	}
+	if err := os.Chmod(filepath.Join(permDir, lockFileName), 0o600); err != nil {
+		t.Fatalf("restore lockfile 0600 after 0700 test error: %v", err)
+	}
+
+	// Valid 0600 operation still succeeds after 0700 restorations.
+	if _, err := permStore.Update("run-perm-01", UpdateRequest{Status: StatusStaged}); err != nil {
+		t.Fatalf("valid 0600 Update error: %v", err)
+	}
+
+	// 5. Unsafe symlink/FIFO/0644/0700 temp artifacts during Recover are preserved safely without blocking, following, or deleting.
 	symTmpPath := filepath.Join(permDir, ".registry-sym.tmp")
 	if err := os.Symlink(outsideTarget, symTmpPath); err != nil {
 		t.Fatalf("Symlink .tmp error: %v", err)
@@ -494,14 +535,31 @@ func TestRegistryLinuxFIFORejectionAndPermissions(t *testing.T) {
 	if err := os.Chmod(permTmpPath, 0o644); err != nil {
 		t.Fatalf("Chmod perm644 .tmp error: %v", err)
 	}
+	// Put an exact live replica in a 0700 temp file to verify 0700 rejection prevents treating it as cleanable.
+	liveBytesFor700, err := os.ReadFile(permStore.Path())
+	if err != nil {
+		t.Fatalf("ReadFile permStore live error: %v", err)
+	}
+	perm700TmpPath := filepath.Join(permDir, ".registry-perm700.tmp")
+	if err := os.WriteFile(perm700TmpPath, liveBytesFor700, 0o600); err != nil {
+		t.Fatalf("WriteFile perm700 .tmp error: %v", err)
+	}
+	if err := os.Chmod(perm700TmpPath, 0o700); err != nil {
+		t.Fatalf("Chmod perm700 .tmp error: %v", err)
+	}
 	rep, err := permStore.Recover()
 	if err != nil {
-		t.Fatalf("Recover with symlink/FIFO/0644 temp artifacts error: %v", err)
+		t.Fatalf("Recover with symlink/FIFO/0644/0700 temp artifacts error: %v", err)
 	}
-	if len(rep.CleanedTempFiles) != 0 || len(rep.PreservedTempFiles) != 3 {
-		t.Fatalf("expected 3 preserved unsafe temp artifacts, got %+v", rep)
+	if len(rep.CleanedTempFiles) != 0 || len(rep.PreservedTempFiles) != 4 {
+		t.Fatalf("expected 4 preserved unsafe temp artifacts, got %+v", rep)
 	}
-	for _, keep := range []string{symTmpPath, fifoTmpPath, permTmpPath} {
+	for _, f := range rep.TempFiles {
+		if f.Name == ".registry-perm700.tmp" && f.Status != TempPreservedAmbiguous {
+			t.Fatalf("0700 temp file finding status = %s, want %s (%+v)", f.Status, TempPreservedAmbiguous, f)
+		}
+	}
+	for _, keep := range []string{symTmpPath, fifoTmpPath, permTmpPath, perm700TmpPath} {
 		if _, err := os.Lstat(keep); err != nil {
 			t.Fatalf("unsafe temp artifact %q should remain preserved on disk: %v", keep, err)
 		}

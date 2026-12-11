@@ -29,6 +29,8 @@ const (
 	// DefaultMaxDirEntries caps the number of directory entries scanned during temp recovery.
 	DefaultMaxDirEntries = 10000
 
+	maxRegistryJSONDepth = 512
+
 	tempFilePrefix = ".registry-"
 	tempFileSuffix = ".tmp"
 )
@@ -86,7 +88,7 @@ var (
 	// ErrLockConflict is returned when .registry.lock is missing, replaced, or compromised.
 	ErrLockConflict = errors.New("registry lockfile missing or compromised")
 
-	// ErrRegistryTooLarge is returned when registry.json exceeds the maximum permitted byte limit.
+	// ErrRegistryTooLarge is returned when reading or encoding registry.json exceeds the maximum permitted byte limit.
 	ErrRegistryTooLarge = errors.New("registry file exceeds maximum permitted size")
 
 	// ErrPostRenameDirSync is returned when atomic rename succeeded (so the new state may already
@@ -657,6 +659,27 @@ func (s *Store) Recover() (RecoveryReport, error) {
 	return s.recoverPlatform(true)
 }
 
+var (
+	allowedRegistryTopKeys = map[string]struct{}{
+		"version": {},
+		"runs":    {},
+	}
+	allowedRunRecordKeys = map[string]struct{}{
+		"runId":     {},
+		"status":    {},
+		"createdAt": {},
+		"updatedAt": {},
+		"error":     {},
+		"recovery":  {},
+	}
+	allowedRecoveryInfoKeys = map[string]struct{}{
+		"reason":        {},
+		"quarantineDir": {},
+		"recordedAt":    {},
+		"operatorNote":  {},
+	}
+)
+
 func validateRegistryBytes(data []byte) (RegistryFile, error) {
 	var topMap map[string]json.RawMessage
 	if err := decodeStrictJSON(data, &topMap, false); err != nil {
@@ -672,6 +695,10 @@ func validateRegistryBytes(data []byte) (RegistryFile, error) {
 	}
 	if version != CurrentSchemaVersion {
 		return RegistryFile{}, fmt.Errorf("%w: got %d, want %d", ErrUnsupportedVersion, version, CurrentSchemaVersion)
+	}
+
+	if err := validateCanonicalSchemaV1Keys(topMap); err != nil {
+		return RegistryFile{}, err
 	}
 
 	var reg RegistryFile
@@ -714,9 +741,128 @@ func validateRegistryBytes(data []byte) (RegistryFile, error) {
 	return reg, nil
 }
 
-func decodeStrictJSON(data []byte, dst any, disallowUnknown bool) error {
+func validateCanonicalSchemaV1Keys(topMap map[string]json.RawMessage) error {
+	if err := validateAllowedKeys(topMap, allowedRegistryTopKeys, "top-level"); err != nil {
+		return err
+	}
+	rawRuns, hasRuns := topMap["runs"]
+	if !hasRuns || bytes.Equal(bytes.TrimSpace(rawRuns), []byte("null")) {
+		return fmt.Errorf("%w: missing runs map", ErrCorruptRegistry)
+	}
+	var runsMap map[string]json.RawMessage
+	if err := decodeStrictJSON(rawRuns, &runsMap, false); err != nil {
+		return fmt.Errorf("%w: invalid runs map: %v", ErrCorruptRegistry, err)
+	}
+	for runID, rawRec := range runsMap {
+		if bytes.Equal(bytes.TrimSpace(rawRec), []byte("null")) {
+			return fmt.Errorf("%w: record %q must not be null", ErrCorruptRegistry, runID)
+		}
+		var recMap map[string]json.RawMessage
+		if err := decodeStrictJSON(rawRec, &recMap, false); err != nil {
+			return fmt.Errorf("%w: record %q invalid JSON object: %v", ErrCorruptRegistry, runID, err)
+		}
+		if err := validateAllowedKeys(recMap, allowedRunRecordKeys, fmt.Sprintf("record %q", runID)); err != nil {
+			return err
+		}
+		if rawRecov, hasRecov := recMap["recovery"]; hasRecov && !bytes.Equal(bytes.TrimSpace(rawRecov), []byte("null")) {
+			var recovMap map[string]json.RawMessage
+			if err := decodeStrictJSON(rawRecov, &recovMap, false); err != nil {
+				return fmt.Errorf("%w: record %q invalid recovery JSON object: %v", ErrCorruptRegistry, runID, err)
+			}
+			if err := validateAllowedKeys(recovMap, allowedRecoveryInfoKeys, fmt.Sprintf("record %q recovery", runID)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateAllowedKeys(fields map[string]json.RawMessage, allowed map[string]struct{}, scope string) error {
+	for k := range fields {
+		if _, ok := allowed[k]; !ok {
+			return fmt.Errorf("%w: %s contains unknown or non-canonical field %q", ErrCorruptRegistry, scope, k)
+		}
+	}
+	return nil
+}
+
+func validateJSONStrictTokens(data []byte) error {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return errors.New("empty file")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := validateJSONValue(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing JSON content")
+	}
+	return nil
+}
+
+func validateJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxRegistryJSONDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kTok, kErr := dec.Token()
+			if kErr != nil {
+				return kErr
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return fmt.Errorf("expected JSON string key, got %T", kTok)
+			}
+			if _, exists := seen[key]; exists {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[key] = struct{}{}
+			if err := validateJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if endTok != json.Delim('}') {
+			return fmt.Errorf("expected closing '}', got %v", endTok)
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if err := validateJSONValue(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if endTok != json.Delim(']') {
+			return fmt.Errorf("expected closing ']', got %v", endTok)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+func decodeStrictJSON(data []byte, dst any, disallowUnknown bool) error {
+	if err := validateJSONStrictTokens(data); err != nil {
+		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if disallowUnknown {
@@ -738,6 +884,9 @@ func (s *Store) saveLockedPlatform(dirFD int, lockID dirIdentity, reg RegistryFi
 		return fmt.Errorf("marshal registry: %w", err)
 	}
 	encoded = append(encoded, '\n')
+	if s.maxFileBytes > 0 && int64(len(encoded)) > s.maxFileBytes {
+		return fmt.Errorf("%w: encoded registry size %d exceeds %d bytes", ErrRegistryTooLarge, len(encoded), s.maxFileBytes)
+	}
 
 	preRename := func() error {
 		if s.hooks != nil && s.hooks.beforeRename != nil {

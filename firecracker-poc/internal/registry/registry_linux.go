@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	atSymlinkNoFollow = 0x100
-	dirReadBatchSize  = 512
-	permMaskNoGroup   = 0o7077
+	atSymlinkNoFollow     = 0x100
+	dirReadBatchSize      = 512
+	dirPermForbiddenMask  = 0o7077
+	filePermForbiddenMask = 0o7177
 )
 
 func defaultFileOps() fileOps {
@@ -39,7 +40,7 @@ func defaultFileOps() fileOps {
 				_ = unlinkatFile(dirFD, tmpName)
 				return nil, "", fErr
 			}
-			if (st.Mode&syscall.S_IFMT) != syscall.S_IFREG || (st.Mode&permMaskNoGroup) != 0 || st.Uid != uint32(os.Geteuid()) {
+			if (st.Mode&syscall.S_IFMT) != syscall.S_IFREG || (st.Mode&filePermForbiddenMask) != 0 || st.Uid != uint32(os.Geteuid()) {
 				_ = syscall.Close(fd)
 				_ = unlinkatFile(dirFD, tmpName)
 				return nil, "", fmt.Errorf("%w: newly created temp file %q failed permission/type check", ErrInsecurePermissions, tmpName)
@@ -260,7 +261,7 @@ func checkDirPermissions(st syscall.Stat_t, dirPath string) error {
 	if st.Uid != uint32(os.Geteuid()) {
 		return fmt.Errorf("%w: directory %q uid=%d does not match effective uid=%d", ErrInsecurePermissions, dirPath, st.Uid, os.Geteuid())
 	}
-	if (st.Mode & permMaskNoGroup) != 0 {
+	if (st.Mode & dirPermForbiddenMask) != 0 {
 		return fmt.Errorf("%w: directory %q has permissive mode %#o (expected owner-only <= 0700)", ErrInsecurePermissions, dirPath, st.Mode&0o7777)
 	}
 	return nil
@@ -280,7 +281,7 @@ func checkRegularFilePermissions(st syscall.Stat_t, name string) error {
 	if st.Uid != uint32(os.Geteuid()) {
 		return fmt.Errorf("%w: file %q uid=%d does not match effective uid=%d", ErrInsecurePermissions, name, st.Uid, os.Geteuid())
 	}
-	if (st.Mode & permMaskNoGroup) != 0 {
+	if (st.Mode & filePermForbiddenMask) != 0 {
 		return fmt.Errorf("%w: file %q has permissive mode %#o (expected owner-only <= 0600)", ErrInsecurePermissions, name, st.Mode&0o7777)
 	}
 	return nil

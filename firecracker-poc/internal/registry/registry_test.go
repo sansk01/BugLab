@@ -92,7 +92,7 @@ func TestRegistryNewStoreValidationAndPath(t *testing.T) {
 func TestRegistryValidateRegistryBytes(t *testing.T) {
 	t.Parallel()
 
-	validJSON := []byte(`{"version": 1, "runs": {"run-01": {"runId": "run-01", "status": "QUARANTINED", "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "2026-12-03T00:00:01Z", "error": "warn", "recovery": {"reason": "corrupt", "quarantineDir": ".quarantine/run-01", "recordedAt": "2026-12-03T00:00:01Z", "operatorNote": "hold"}}}}`)
+	validJSON := []byte(`{"version": 1, "runs": {"run-01": {"runId": "run-01", "status": "QUARANTINED", "createdAt": "2026-12-03T00:00:00Z", "updatedAt": "2026-12-03T00:00:01Z", "error": "warn {\"k\":1,\"k\":2}", "recovery": {"reason": "corrupt", "quarantineDir": ".quarantine/run-01", "recordedAt": "2026-12-03T00:00:01Z", "operatorNote": "hold"}}}}`)
 	reg, err := validateRegistryBytes(validJSON)
 	if err != nil || reg.Version != CurrentSchemaVersion || len(reg.Runs) != 1 {
 		t.Fatalf("validateRegistryBytes(valid) = %+v, err=%v", reg, err)
@@ -115,6 +115,21 @@ func TestRegistryValidateRegistryBytes(t *testing.T) {
 		{name: "invalid_status", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"BOGUS","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z"}}}`},
 		{name: "updated_before_created", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"CREATED","createdAt":"2026-12-03T00:00:05Z","updatedAt":"2026-12-03T00:00:01Z"}}}`},
 		{name: "empty_recovery_reason", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"QUARANTINED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:01Z","recovery":{"reason":" ","recordedAt":"2026-12-03T00:00:01Z"}}}}`},
+		{name: "duplicate_version_keys", raw: `{"version":99,"version":1,"runs":{}}`},
+		{name: "duplicate_version_same_value", raw: `{"version":1,"version":1,"runs":{}}`},
+		{name: "duplicate_runs_keys", raw: `{"version":1,"runs":{},"runs":{"r1":{"runId":"r1","status":"CREATED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z"}}}`},
+		{name: "duplicate_run_entry_in_runs", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"CREATED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z"},"r1":{"runId":"r1","status":"CLEANED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:01Z"}}}`},
+		{name: "duplicate_run_record_status_field", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"QUARANTINED","status":"CREATED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z"}}}`},
+		{name: "case_colliding_status_and_STATUS", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"QUARANTINED","STATUS":"CREATED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z"}}}`},
+		{name: "case_variant_Status_alone", raw: `{"version":1,"runs":{"r1":{"runId":"r1","Status":"CREATED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z"}}}`},
+		{name: "case_variant_top_level_Version", raw: `{"version":1,"Version":2,"runs":{}}`},
+		{name: "case_variant_top_level_Runs", raw: `{"version":1,"runs":{},"Runs":{}}`},
+		{name: "case_colliding_recovery_Reason", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"QUARANTINED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:01Z","recovery":{"reason":"a","REASON":"b","recordedAt":"2026-12-03T00:00:01Z"}}}}`},
+		{name: "case_variant_recovery_QuarantineDir", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"QUARANTINED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:01Z","recovery":{"reason":"a","QuarantineDir":".quarantine/x","recordedAt":"2026-12-03T00:00:01Z"}}}}`},
+		{name: "case_variant_recovery_RecordedAt", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"QUARANTINED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:01Z","recovery":{"reason":"a","RecordedAt":"2026-12-03T00:00:01Z"}}}}`},
+		{name: "case_variant_recovery_OperatorNote", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"QUARANTINED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:01Z","recovery":{"reason":"a","recordedAt":"2026-12-03T00:00:01Z","OperatorNote":"note"}}}}`},
+		{name: "duplicate_nested_object_keys", raw: `{"version":1,"runs":{},"meta":{"nested":{"k":1,"k":2}}}`},
+		{name: "unicode_escaped_duplicate_status", raw: `{"version":1,"runs":{"r1":{"runId":"r1","status":"CREATED","\u0073tatus":"CLEANED","createdAt":"2026-12-03T00:00:00Z","updatedAt":"2026-12-03T00:00:00Z"}}}`},
 	}
 	for _, tc := range corruptCases {
 		tc := tc
@@ -272,5 +287,9 @@ func TestRegistryEvaluateAndClassifyTempSnapshot(t *testing.T) {
 	}
 	if f, del := evaluateTempFileBytes(".registry-sym.tmp", nil, true, ErrSymlinkEscape, liveCleaned, true); del || f.Status != TempPreservedAmbiguous || !strings.Contains(f.Error, ErrSymlinkEscape.Error()) {
 		t.Fatalf("symlink read error expected %s, got del=%v f=%+v", TempPreservedAmbiguous, del, f)
+	}
+	dupKeyTmp := fmt.Sprintf(`{"version":1,"runs":{"run-t1t2":{"runId":"run-t1t2","status":"CLEANED","STATUS":"CLEANED","createdAt":%q,"updatedAt":%q}}}`, t0.Format(time.RFC3339Nano), t2.Format(time.RFC3339Nano))
+	if f, del := evaluateTempFileBytes(".registry-casedup.tmp", []byte(dupKeyTmp), true, nil, liveCleaned, true); del || f.Status != TempPreservedCorrupt {
+		t.Fatalf("case-colliding duplicate temp expected %s/canDelete=false, got del=%v f=%+v", TempPreservedCorrupt, del, f)
 	}
 }
